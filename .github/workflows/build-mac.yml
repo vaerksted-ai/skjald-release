@@ -1,0 +1,200 @@
+name: Build Mac installers
+
+# Builds the Mac app from the private source at a tag and attaches the
+# installers to a draft release here. Public repo, so macOS runners cost nothing.
+#
+# Needs these secrets in this repo (Settings, Secrets and variables, Actions):
+#   SKJALD_SOURCE_TOKEN   a token with read access to vaerksted-ai/skjald
+#   APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, KEYCHAIN_PASSWORD
+#   APPLE_ID, APPLE_ID_PASSWORD, APPLE_TEAM_ID
+#   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+#   SKJALD_RSA_PUBLIC_KEY
+#   SKJALD_GOOGLE_CLIENT_ID, SKJALD_GOOGLE_CLIENT_SECRET, SKJALD_MICROSOFT_CLIENT_ID
+#   SUPABASE_URL, SUPABASE_ANON_KEY
+# Optional variable: SKJALD_CLOUD_URL (defaults to https://cloud.skjald.app)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source-ref:
+        description: 'Tag or branch in vaerksted-ai/skjald to build'
+        required: true
+        default: 'v0.9.0'
+
+permissions:
+  contents: write
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Create draft release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release-id: ${{ steps.release.outputs.id }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: vaerksted-ai/skjald
+          ref: ${{ inputs.source-ref }}
+          token: ${{ secrets.SKJALD_SOURCE_TOKEN }}
+          fetch-depth: 0
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(grep -o '"version": "[^"]*"' frontend/src-tauri/tauri.conf.json | cut -d'"' -f4)
+          test -n "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Version: $VERSION"
+
+      - name: Create the draft release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          TAG="v$VERSION"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "Skjald $TAG" --notes "Built from vaerksted-ai/skjald at ${{ inputs.source-ref }}."
+          ID=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+          echo "Release $TAG is $ID"
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            name: Apple Silicon
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            name: Intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: vaerksted-ai/skjald
+          ref: ${{ inputs.source-ref }}
+          token: ${{ secrets.SKJALD_SOURCE_TOKEN }}
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.5
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+
+      - name: Setup pnpm cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-${{ matrix.target }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-pnpm-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: ${{ runner.os }}-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: |
+          cd frontend
+          pnpm install --frozen-lockfile
+
+      - name: Import Apple Developer Certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          echo "$APPLE_CERTIFICATE" | base64 --decode > certificate.p12
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security set-keychain-settings -t 3600 -u build.keychain
+          security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
+          security find-identity -v -p codesigning build.keychain
+
+      - name: Pick the signing identity
+        run: |
+          CERT_ID=$(security find-identity -v -p codesigning build.keychain | grep "Developer ID Application" | awk -F'"' '{print $2}')
+          test -n "$CERT_ID" || { echo "No Developer ID Application certificate in the keychain"; exit 1; }
+          echo "CERT_ID=$CERT_ID" >> $GITHUB_ENV
+
+      - name: Build llama-helper sidecar
+        run: |
+          cargo build --release -p llama-helper --features metal
+          mkdir -p frontend/src-tauri/binaries
+          cp target/release/llama-helper "frontend/src-tauri/binaries/llama-helper-${{ matrix.target }}"
+
+      - name: Stage ONNX Runtime
+        shell: bash
+        run: ./frontend/scripts/stage-desktop-onnx.sh | tail -2 | sed -e 's/^export //' -e 's/"//g' >> "$GITHUB_ENV"
+
+      - name: Show Skjald Cloud address
+        shell: bash
+        env:
+          SKJALD_CLOUD_URL: ${{ vars.SKJALD_CLOUD_URL || 'https://cloud.skjald.app' }}
+        run: echo "SKJALD_CLOUD_URL=${SKJALD_CLOUD_URL:-<not set>}"
+
+      - name: Build the app
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ env.CERT_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          SKJALD_RSA_PUBLIC_KEY: ${{ secrets.SKJALD_RSA_PUBLIC_KEY }}
+          SKJALD_GOOGLE_CLIENT_ID: ${{ secrets.SKJALD_GOOGLE_CLIENT_ID }}
+          SKJALD_GOOGLE_CLIENT_SECRET: ${{ secrets.SKJALD_GOOGLE_CLIENT_SECRET }}
+          SKJALD_MICROSOFT_CLIENT_ID: ${{ secrets.SKJALD_MICROSOFT_CLIENT_ID }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          SKJALD_CLOUD_URL: ${{ vars.SKJALD_CLOUD_URL || 'https://cloud.skjald.app' }}
+        with:
+          projectPath: frontend
+          args: --target ${{ matrix.target }}
+          tagName: v${{ needs.prepare.outputs.version }}
+          releaseId: ${{ needs.prepare.outputs.release-id }}
+          releaseDraft: true
+          includeUpdaterJson: true
