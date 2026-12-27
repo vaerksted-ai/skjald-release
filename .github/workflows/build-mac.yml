@@ -2,6 +2,10 @@ name: Build Mac installers
 
 # Builds the Mac app from the private source at a tag and attaches the
 # installers to a draft release here. Public repo, so macOS runners cost nothing.
+# When both builds pass, the publish job adds stable-named copies of the
+# installers and publishes the release, so the public download addresses
+# (https://github.com/vaerksted-ai/skjald-release/releases/latest/download/<name>)
+# work. downloads.vaerksted.ai redirects to those addresses (Cloudflare redirect rules).
 #
 # Needs these secrets in this repo (Settings, Secrets and variables, Actions):
 #   SKJALD_SOURCE_TOKEN   a token with read access to vaerksted-ai/skjald
@@ -29,8 +33,42 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  preflight:
+    name: Check the 15 values are set
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail fast if a value is missing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          SKJALD_RSA_PUBLIC_KEY: ${{ secrets.SKJALD_RSA_PUBLIC_KEY }}
+          SKJALD_GOOGLE_CLIENT_ID: ${{ secrets.SKJALD_GOOGLE_CLIENT_ID }}
+          SKJALD_GOOGLE_CLIENT_SECRET: ${{ secrets.SKJALD_GOOGLE_CLIENT_SECRET }}
+          SKJALD_MICROSOFT_CLIENT_ID: ${{ secrets.SKJALD_MICROSOFT_CLIENT_ID }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          SKJALD_SOURCE_TOKEN: ${{ secrets.SKJALD_SOURCE_TOKEN }}
+        run: |
+          missing=0
+          for n in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD \
+                   APPLE_ID APPLE_ID_PASSWORD APPLE_TEAM_ID \
+                   TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+                   SKJALD_RSA_PUBLIC_KEY SKJALD_GOOGLE_CLIENT_ID SKJALD_GOOGLE_CLIENT_SECRET \
+                   SKJALD_MICROSOFT_CLIENT_ID SUPABASE_URL SUPABASE_ANON_KEY SKJALD_SOURCE_TOKEN; do
+            v="${!n}"
+            if [ -n "$v" ]; then echo "$n: set"; else echo "::error::$n is MISSING"; missing=$((missing+1)); fi
+          done
+          if [ "$missing" -gt 0 ]; then echo "$missing value(s) missing, stopping before the 40 minute build."; exit 1; fi
+
   prepare:
     name: Create draft release
+    needs: preflight
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -198,3 +236,43 @@ jobs:
           releaseId: ${{ needs.prepare.outputs.release-id }}
           releaseDraft: true
           includeUpdaterJson: true
+
+  publish:
+    name: Publish release and stable download names
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Download release assets
+        run: |
+          mkdir -p assets
+          gh release download "v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir assets
+          ls -la assets
+          test -f assets/latest.json || { echo "ERROR: latest.json missing from the release"; exit 1; }
+
+      - name: Add stable-named copies
+        working-directory: assets
+        run: |
+          arm=$(ls ./*aarch64*.dmg 2>/dev/null | head -1 || true)
+          intel=$(ls ./*x64*.dmg 2>/dev/null | head -1 || true)
+          test -n "$arm"   || { echo "ERROR: no Apple silicon DMG in the release"; exit 1; }
+          test -n "$intel" || { echo "ERROR: no Intel DMG in the release"; exit 1; }
+          cp "$arm"   Skjald-latest-apple-silicon.dmg
+          cp "$intel" Skjald-latest-intel.dmg
+          cp "$intel" Skjald-latest.dmg   # Intel stays the default name, as before
+          gh release upload "v${VERSION}" Skjald-latest-apple-silicon.dmg Skjald-latest-intel.dmg Skjald-latest.dmg \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Publish the release
+        run: gh release edit "v${VERSION}" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+      - name: Show the public addresses
+        run: |
+          B="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download"
+          for f in Skjald-latest.dmg Skjald-latest-intel.dmg Skjald-latest-apple-silicon.dmg latest.json; do
+            printf '%s  ' "$f"; curl -sIL -o /dev/null -w '%{http_code}\n' "$B/$f"
+          done
